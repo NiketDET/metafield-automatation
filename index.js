@@ -6,69 +6,95 @@ dotenv.config();
 const SHOPIFY_API_URL = `https://${process.env.SHOPIFY_STORE_NAME}.myshopify.com/admin/api/2025-07/graphql.json`;
 const SHOPIFY_ACCESS_TOKEN = process.env.SHOPIFY_ADMIN_ACCESS_TOKEN;
 
-const fetchProductsBySkus = async (skus) => {
-  const queryString = skus.map(sku => `sku:${sku}`).join(" OR ");
-  // const queryString = skus.map(sku => `sku:"${sku}"`).join(" OR ");
-  // console.log(queryString, '090909');
+const fetchProductsByHandles = async (handlesArray) => {
+  console.log(`\nConnecting to: ${SHOPIFY_API_URL}`);
+  
+  const queryString = handlesArray.map(handle => `handle:${handle}`).join(" OR ");
+  const maxRetries = 3;
+  let attempt = 0;
 
-  try {
-    const response = await axios.post(
-      SHOPIFY_API_URL,
-      {
-        query: `
-          query ProductsBySkus($query: String!) {
-            products(first: 100, query: $query) {
-              edges {
-                node {
-                  id
-                  handle
-                  variants(first: 1) {
-                    edges {
-                      node {
-                        sku
-                      }
-                    }
+  while (attempt < maxRetries) {
+    try {
+      const response = await axios.post(
+        SHOPIFY_API_URL,
+        {
+          query: `
+            query ProductsByHandles($query: String!) {
+              products(first: 100, query: $query) {
+                edges {
+                  node {
+                    id
+                    handle
                   }
                 }
               }
             }
-          }
-        `,
-        variables: { query: queryString }
-      },
-      {
-        headers: {
-          "Content-Type": "application/json",
-          "X-Shopify-Access-Token": SHOPIFY_ACCESS_TOKEN
+          `,
+          variables: { query: queryString }
+        },
+        {
+          headers: {
+            "Content-Type": "application/json",
+            "X-Shopify-Access-Token": SHOPIFY_ACCESS_TOKEN
+          },
+          timeout: 10000 // 10 second timeout
         }
+      );
+
+      const edges = response.data.data?.products?.edges || [];
+      const results = {};
+
+      edges.forEach(edge => {
+        const productId = edge.node.id;
+        const handle = edge.node.handle;
+        if (handle) results[handle] = { productId };
+      });
+
+      return results;
+    } catch (err) {
+      attempt++;
+      console.error(`Attempt ${attempt} failed: ${err.message}`);
+      
+      if (attempt >= maxRetries) {
+        console.error("All attempts to fetch products failed.");
+        return {};
       }
-    );
-
-    const edges = response.data.data?.products?.edges || [];
-    const results = {};
-
-    edges.forEach(edge => {
-      const productId = edge.node.id;
-      const handle = edge.node.handle;
-      const sku = edge.node.variants.edges[0]?.node.sku;
-      if (sku) results[sku] = { productId, handle };
-    });
-
-    return results;
-  } catch (err) {
-    console.error("Error fetching products by SKUs:", err.message);
-    return {};
+      
+      // Wait before retrying (1s, 2s, 3s...)
+      console.log(`Retrying in ${attempt}s...`);
+      await new Promise(resolve => setTimeout(resolve, attempt * 1000));
+    }
   }
 };
 
 const updateProductMetafields = async (productId, data) => {
-  const metafields = Object.entries(data).map(([key, value]) => ({
-    ownerId: productId,
-    namespace: "custom",
-    key,
-    type: "single_line_text_field",
-    value
-  }));
+  const metafields = Object.entries(data).map(([key, value]) => {
+    let type = "single_line_text_field";
+    let formattedValue = value;
+    
+    // 1. Auto-detect Array (List of Metaobjects or text)
+    if (Array.isArray(value)) {
+      if (value.length > 0 && typeof value[0] === "string" && value[0].startsWith("gid://shopify/Metaobject/")) {
+        type = "list.metaobject_reference";
+      } else {
+        type = "list.single_line_text_field";
+      }
+      // Shopify requires arrays to be JSON stringified
+      formattedValue = JSON.stringify(value);
+    } 
+    // 2. Auto-detect single Metaobject reference
+    else if (typeof value === "string" && value.startsWith("gid://shopify/Metaobject/")) {
+      type = "metaobject_reference";
+    }
+
+    return {
+      ownerId: productId,
+      namespace: "custom",
+      key,
+      type,
+      value: formattedValue
+    };
+  });
 
   try {
     const response = await axios.post(
@@ -104,11 +130,11 @@ const updateProductMetafields = async (productId, data) => {
 
     const { metafieldsSet } = response.data.data || {};
     if (metafieldsSet?.userErrors?.length) {
-      console.error(`Update failed for product ${productId}:, ${JSON.stringify(metafieldsSet.userErrors)}`);
+      console.error(`Update failed for product ${productId}: ${JSON.stringify(metafieldsSet.userErrors)}`);
       return false;
     }
 
-    console.log(`Updated product ${productId}:, metafieldsSet.metafields`);
+    console.log(`Updated product ${productId}`);
     return true;
   } catch (err) {
     console.error(`Error updating metafields for product ${productId}:`, err.message);
@@ -117,25 +143,25 @@ const updateProductMetafields = async (productId, data) => {
 };
 
 const run = async (productsData) => {
-  const skus = [...new Set(productsData.map(p => p.sku))];
-  const productMap = await fetchProductsBySkus(skus);
+  const handlesList = [...new Set(productsData.map(p => p.handle))];
+  const productMap = await fetchProductsByHandles(handlesList);
 
   let successCount = 0;
   let failCount = 0;
-  const handles = [];
+  const processedHandles = [];
 
   for (const item of productsData) {
-    const { sku, ...fields } = item;
-    const productEntry = productMap[sku];
+    const { handle, ...fields } = item;
+    const productEntry = productMap[handle];
 
     if (!productEntry) {
-      console.warn(`${sku}`);
+      console.warn(`Could not find product for handle: ${handle}`);
       failCount++;
       continue;
     }
 
-    const { productId, handle } = productEntry;
-    handles.push(handle);
+    const { productId } = productEntry;
+    processedHandles.push(handle);
 
     const success = await updateProductMetafields(productId, fields);
     if (success) successCount++;
@@ -143,18 +169,70 @@ const run = async (productsData) => {
   }
 
   console.log(`\nUpdate Summary: ${successCount} success, ${failCount} failed`);
-  console.log(`Handles: ${handles.join(",")}`);
+  console.log(`Successfully updated handles: ${processedHandles.join(", ")}`);
 };
 
+// Replace SKUs with Product Handles here:
+// At the bottom of index.js
+// const screws = [
+//   { 
+//     handle: "teddy-soft-toy", 
+//     product_category: "Toy",
+    
+//     // 1. Single Metaobject example:
+//     main_tab: "gid://shopify/Metaobject/177729470595",
+    
+//     // 2. LIST of Metaobjects example (notice the square brackets):
+//     related_tabs: [
+//       "gid://shopify/Metaobject/177729470595",
+//       "gid://shopify/Metaobject/987654321000",
+//       "gid://shopify/Metaobject/112233445566"
+//     ]
+//   }
+// ];
+
+// At the bottom of index.js
 const screws = [
-{ sku: "MS51967-3", diameter: "1/4", thread: "20" },
-{ sku: "MS51967-6", diameter: "5/16", thread: "18" },
-{ sku: "MS51967-9", diameter: "3/8", thread: "16" },
-{ sku: "MS51967-12", diameter: "7/16", thread: "14" },
-{ sku: "MS51967-15", diameter: "1/2", thread: "13" },
-{ sku: "MS51967-18", diameter: "9/16", thread: "12" },
-{ sku: "MS51967-21", diameter: "5/8", thread: "11" },
-{ sku: "MS51967-24", diameter: "3/4", thread: "10" },
+  { 
+    handle: "fress-grass-iced-copy", 
+    product_tabs: [
+       "gid://shopify/Metaobject/177729405059",
+       "gid://shopify/Metaobject/177729437827",
+       "gid://shopify/Metaobject/177729470595"
+    ]
+  },
+    { 
+    handle: "fress-grass-iced", 
+    product_tabs: [
+      "gid://shopify/Metaobject/177729470595",
+      "gid://shopify/Metaobject/177729405059",
+      "gid://shopify/Metaobject/177729437827"
+    ]
+  },
+    { 
+    handle: "wave-trail-bundle", 
+    product_tabs: [
+      "gid://shopify/Metaobject/177729437827",
+      "gid://shopify/Metaobject/177729470595",
+      "gid://shopify/Metaobject/177729405059"
+    ]
+  },
+    { 
+    handle: "red-iced-tea", 
+    product_tabs: [
+      "gid://shopify/Metaobject/177729437827",
+      "gid://shopify/Metaobject/177729470595",
+      "gid://shopify/Metaobject/177729405059"
+    ]
+  },
+  { 
+    handle: "iced-tea", 
+    product_tabs: [
+      "gid://shopify/Metaobject/177729437827",
+      "gid://shopify/Metaobject/177729470595",
+      "gid://shopify/Metaobject/177729405059"
+    ]
+  }
 ];
 
 
